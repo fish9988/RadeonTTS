@@ -1,0 +1,13 @@
+/index-tts/
+.venv*/
+__pycache__/
+.ruff_cache/
+*.wav
+*.flac
+*.mp3
+*.log
+outputs/
+checkpoints/
+*.pth
+*.safetensors
+.env

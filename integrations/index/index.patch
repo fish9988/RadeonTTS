@@ -1,0 +1,540 @@
+diff --git a/indextts/accel/__init__.py b/indextts/accel/__init__.py
+index 8f6df0a..e481735 100644
+--- a/indextts/accel/__init__.py
++++ b/indextts/accel/__init__.py
+@@ -1,9 +1,20 @@
+-from .accel_engine import AccelInferenceEngine  # noqa: F401
+-from .attention import (  # noqa: F401
+-    Attention,
+-    get_forward_context,
+-    reset_forward_context,
+-    set_forward_context,
+-)
+-from .gpt2_accel import GPT2AccelAttention, GPT2AccelModel  # noqa: F401
++from .rocm_accel import ROCmSDPAAccelEngine  # noqa: F401
+ from .kv_manager import KVCacheManager, Seq  # noqa: F401
++
++try:
++    from .accel_engine import AccelInferenceEngine  # noqa: F401
++    from .attention import (  # noqa: F401
++        Attention,
++        get_forward_context,
++        reset_forward_context,
++        set_forward_context,
++    )
++    from .gpt2_accel import GPT2AccelAttention, GPT2AccelModel  # noqa: F401
++except ImportError:
++    AccelInferenceEngine = None
++    Attention = None
++    get_forward_context = None
++    reset_forward_context = None
++    set_forward_context = None
++    GPT2AccelAttention = None
++    GPT2AccelModel = None
+diff --git a/indextts/gpt/model_v2.py b/indextts/gpt/model_v2.py
+index 41e6872..ecaf018 100644
+--- a/indextts/gpt/model_v2.py
++++ b/indextts/gpt/model_v2.py
+@@ -433,36 +433,57 @@ class UnifiedVoice(nn.Module):
+         )
+ 
+         if self.use_accel and torch.cuda.is_available():
+-            # Check if flash attention is available
+-            try:
+-                import flash_attn
+-            except ImportError:
+-                raise ImportError("flash_attn is required for acceleration but not installed. Please install from https://github.com/Dao-AILab/flash-attention/releases/")
+-
+-            from indextts.accel import GPT2AccelModel, AccelInferenceEngine
+-
+-            # Create accel model
+-            accel_gpt = GPT2AccelModel(gpt_config)
+-            accel_gpt.load_state_dict(self.gpt.state_dict(), strict=False)
+-
+-            if half:
+-                accel_gpt = accel_gpt.half().cuda()
++            is_rocm = bool(getattr(torch.version, "hip", None))
++            has_flash_attn = False
++            if not is_rocm:
++                try:
++                    import flash_attn  # noqa: F401
++                    has_flash_attn = True
++                except ImportError:
++                    pass
++
++            if has_flash_attn:
++                from indextts.accel import GPT2AccelModel, AccelInferenceEngine
++
++                # Create accel model
++                accel_gpt = GPT2AccelModel(gpt_config)
++                accel_gpt.load_state_dict(self.gpt.state_dict(), strict=False)
++
++                if half:
++                    accel_gpt = accel_gpt.half().cuda()
++                else:
++                    accel_gpt = accel_gpt.cuda()
++                accel_gpt.eval()
++
++                lm_head_with_norm = nn.Sequential(self.final_norm, self.mel_head)
++                self.accel_engine = AccelInferenceEngine(
++                    model=accel_gpt,
++                    lm_head=lm_head_with_norm,
++                    num_layers=self.layers,
++                    num_heads=self.heads,
++                    head_dim=self.model_dim // self.heads,
++                    block_size=256,
++                    num_blocks=16,  # Reduce to save memory (16*256 = 4096 tokens capacity)
++                    use_cuda_graph=True,
++                )
++                print("acceleration engine initialized (flash_attn)")
+             else:
+-                accel_gpt = accel_gpt.cuda()
+-            accel_gpt.eval()
+-
+-            lm_head_with_norm = nn.Sequential(self.final_norm, self.mel_head)
+-            self.accel_engine = AccelInferenceEngine(
+-                model=accel_gpt,
+-                lm_head=lm_head_with_norm,
+-                num_layers=self.layers,
+-                num_heads=self.heads,
+-                head_dim=self.model_dim // self.heads,
+-                block_size=256,
+-                num_blocks=16,  # Reduce to save memory (16*256 = 4096 tokens capacity)
+-                use_cuda_graph=True,
+-            )
+-            print("acceleration engine initialized")
++                from indextts.accel.rocm_accel import ROCmSDPAAccelEngine
++
++                # Note: self.gpt weights are already moved to device/dtype by caller before post_init_gpt2_config
++                self.accel_engine = ROCmSDPAAccelEngine(
++                    gpt_model=self.gpt,
++                    final_norm=self.final_norm,
++                    mel_head=self.mel_head,
++                    mel_embedding=self.mel_embedding,
++                    mel_pos_embedding=self.mel_pos_embedding,
++                    num_layers=self.layers,
++                    num_heads=self.heads,
++                    head_dim=self.model_dim // self.heads,
++                    max_seq_len=max(2560, self.max_mel_tokens + self.max_text_tokens + 128),
++                    use_cuda_graph=True,
++                )
++                print("acceleration engine initialized (ROCm SDPA + HIP Graph)")
+         self.inference_model = GPT2InferenceModel(
+             gpt_config,
+             self.gpt,
+@@ -801,16 +822,21 @@ class UnifiedVoice(nn.Module):
+         
+         # Use accel engine if available (single sequence only)
+         if self.accel_engine is not None and num_return_sequences == 1:
+-            output = self.accel_engine.generate(
+-                inputs,  # fake input_ids (all 1s + start_mel_token)
++            accel_kwargs = dict(
+                 max_new_tokens=max_length - trunc_index,
+                 attention_mask=attention_mask,
+-                temperature=hf_generate_kwargs.get('temperature', 1),
++                temperature=hf_generate_kwargs.get('temperature', 1.0),
++                top_k=hf_generate_kwargs.get('top_k', 50),
++                top_p=hf_generate_kwargs.get('top_p', 1.0),
+                 stop_tokens=[self.stop_mel_token],
+-                tts_embeddings=inputs_embeds,  # [pad][cond][text] embeddings (87 tokens, NO start_mel_token)
+-                tts_mel_embedding=self.inference_model.embeddings,  # mel_embedding layer
+-                tts_text_pos_embedding=self.inference_model.text_pos_embedding,  # text_pos_embedding layer
++                tts_embeddings=inputs_embeds,  # [pad][cond][text] embeddings (NO start_mel_token)
++                tts_mel_embedding=self.inference_model.embeddings,
++                tts_text_pos_embedding=self.inference_model.text_pos_embedding,
+             )
++            if hasattr(self.accel_engine, "_ensure_graph_captured"):
++                accel_kwargs["repetition_penalty"] = hf_generate_kwargs.get('repetition_penalty', 1.0)
++                accel_kwargs["do_sample"] = hf_generate_kwargs.get('do_sample', True)
++            output = self.accel_engine.generate(inputs, **accel_kwargs)
+         else:
+             output = self.inference_model.generate(inputs, 
+                                                 bos_token_id=self.start_mel_token, pad_token_id=self.stop_mel_token,
+diff --git a/indextts/infer_v2_5.py b/indextts/infer_v2_5.py
+index 2458379..2fe8e40 100644
+--- a/indextts/infer_v2_5.py
++++ b/indextts/infer_v2_5.py
+@@ -230,6 +230,17 @@ class IndexTTS2:
+         self.bigvgan = self.bigvgan.to(self.device)
+         self.bigvgan.remove_weight_norm()
+         self.bigvgan.eval()
++        self._bigvgan_dtype = torch.float32
++        if getattr(torch.version, "hip", None) and self.device.startswith("cuda"):
++            # Bypass MIOpen zero-workspace GemmFwdRest fallback on variable-length Conv1d
++            # (cuts BigVGAN 14s clip latency from ~72s -> ~0.67s on RX 9070 / gfx1201).
++            torch.backends.cudnn.enabled = False
++            if self.use_bf16:
++                self._bigvgan_dtype = torch.float16
++                self.bigvgan = self.bigvgan.to(self._bigvgan_dtype)
++                print(">> ROCm optimization: disabled MIOpen fallback and enabled FP16 BigVGAN")
++            else:
++                print(">> ROCm optimization: disabled MIOpen fallback for BigVGAN")
+         print(">> bigvgan weights restored from:", bigvgan_dir)
+ 
+         self.tokenizer = get_tokenizer(multilingual=True, model_dir=self.model_dir)
+@@ -695,25 +706,36 @@ class IndexTTS2:
+         self._set_gr_progress(0.1, "text processing...")
+         lang_prefix = f'<|{lang.lower()}|> '
+ 
+-        text = self.text_process.clean_pattern.sub(lambda x: self.text_process.char_rep_map[x.group()], text)
+-
+-        if text_normalization:
+-            if lang.lower() in ['zh', 'zhen', 'en']:
+-                text = self.text_process.normalize(text)
+-            elif lang.lower() in ['ja', 'es']:
+-                text = nemo_text_normalize(text, lang.lower())
+-            print(f'text after normalization: {text}')
+-
+-        if lang.lower() in ['ja', 'zh', 'zhen', 'en']:
+-            text = text.lower()
+-        if lang.lower() == 'es':
+-            text = text.upper()
+-        text = apply_pronunciation_annotations(text)
+-
+-        if lang.lower() == 'ja':
+-            text = self.ja_text_process.process_ja_text(text)
+-        text = re.sub(r'<\|([^|]+)\|>', lambda m: f'<|{m.group(1).upper()}|>', text)
+-        segments = self.split_text_by_tokens(text, max_text_tokens_per_segment, lang_prefix)
++        batch_size = generation_kwargs.pop('batch_size', 1)
++        diffusion_steps = generation_kwargs.pop('diffusion_steps', 25)
++        if batch_size < 1 or diffusion_steps < 1:
++            raise ValueError('batch_size and diffusion_steps must be positive')
++        if batch_size > 1 and not hasattr(self.gpt.accel_engine, '_ensure_graph_captured'):
++            raise ValueError('Batched synthesis requires the ROCm accelerator')
++        paragraphs = text if isinstance(text, list) else [text]
++        segments = []
++        ends = []
++        for text in paragraphs:
++            text = self.text_process.clean_pattern.sub(lambda x: self.text_process.char_rep_map[x.group()], text)
++
++            if text_normalization:
++                if lang.lower() in ['zh', 'zhen', 'en']:
++                    text = self.text_process.normalize(text)
++                elif lang.lower() in ['ja', 'es']:
++                    text = nemo_text_normalize(text, lang.lower())
++                print(f'text after normalization: {text}')
++
++            if lang.lower() in ['ja', 'zh', 'zhen', 'en']:
++                text = text.lower()
++            if lang.lower() == 'es':
++                text = text.upper()
++            text = apply_pronunciation_annotations(text)
++
++            if lang.lower() == 'ja':
++                text = self.ja_text_process.process_ja_text(text)
++            text = re.sub(r'<\|([^|]+)\|>', lambda m: f'<|{m.group(1).upper()}|>', text)
++            segments.extend(self.split_text_by_tokens(text, max_text_tokens_per_segment, lang_prefix))
++            ends.append(len(segments))
+         segments_count = len(segments)
+         segment_tokens = []
+         for seg_text in segments:
+@@ -742,6 +764,7 @@ class IndexTTS2:
+         bigvgan_time = 0
+         has_warned = False
+         silence = None # for stream_return
++        pending = []
+         for seg_idx, text_tokens in enumerate(segment_tokens):
+             self._set_gr_progress(0.2 + 0.7 * seg_idx / segments_count,
+                                   f"speech synthesis {seg_idx + 1}/{segments_count}...")
+@@ -752,40 +775,46 @@ class IndexTTS2:
+             m_start_time = time.perf_counter()
+             with torch.no_grad():
+                 with torch.amp.autocast(text_tokens.device.type, enabled=self.dtype is not None, dtype=self.dtype):
+-                    emovec = self.gpt.merge_emovec(
+-                        spk_cond_emb,
+-                        emo_cond_emb,
+-                        torch.tensor([spk_cond_emb.shape[-1]], device=text_tokens.device),
+-                        torch.tensor([emo_cond_emb.shape[-1]], device=text_tokens.device),
+-                        alpha=emo_alpha
+-                    )
+-
+-                    if emo_vector is not None:
+-                        emovec = emovec_mat + (1 - torch.sum(weight_vector)) * emovec
+-                        # emovec = emovec_mat
+-
+-                    codes, speech_conditioning_latent = self.gpt.inference_speech(
+-                        spk_cond_emb,
+-                        text_tokens,
+-                        lang,
+-                        emo_cond_emb,
+-                        cond_lengths=torch.tensor([spk_cond_emb.shape[-1]], device=text_tokens.device),
+-                        emo_cond_lengths=torch.tensor([emo_cond_emb.shape[-1]], device=text_tokens.device),
+-                        emo_vec=emovec,
+-                        campplus_embedding=style,
+-                        wav=spk_audio_prompt,
+-                        do_sample=do_sample,
+-                        top_p=top_p,
+-                        top_k=top_k,
+-                        temperature=temperature,
+-                        num_return_sequences=autoregressive_batch_size,
+-                        length_penalty=length_penalty,
+-                        num_beams=num_beams,
+-                        repetition_penalty=repetition_penalty,
+-                        max_generate_length=max_mel_tokens,
+-                        **generation_kwargs
+-                    )
+-
++                    if not pending:
++                        group = segment_tokens[seg_idx:seg_idx + batch_size]
++                        width = max(t.size(1) for t in group)
++                        batched = torch.cat([F.pad(t, (0, width - t.size(1)), value=1) for t in group])
++                        emovec = self.gpt.merge_emovec(
++                            spk_cond_emb,
++                            emo_cond_emb,
++                            torch.tensor([spk_cond_emb.shape[-1]], device=text_tokens.device),
++                            torch.tensor([emo_cond_emb.shape[-1]], device=text_tokens.device),
++                            alpha=emo_alpha
++                        )
++
++                        if emo_vector is not None:
++                            emovec = emovec_mat + (1 - torch.sum(weight_vector)) * emovec
++                            # emovec = emovec_mat
++
++                        batch_codes, _ = self.gpt.inference_speech(
++                            spk_cond_emb,
++                            batched,
++                            lang.expand(len(group)),
++                            emo_cond_emb,
++                            cond_lengths=torch.tensor([spk_cond_emb.shape[-1]], device=text_tokens.device),
++                            emo_cond_lengths=torch.tensor([emo_cond_emb.shape[-1]], device=text_tokens.device),
++                            emo_vec=emovec,
++                            campplus_embedding=style,
++                            wav=spk_audio_prompt,
++                            do_sample=do_sample,
++                            top_p=top_p,
++                            top_k=top_k,
++                            temperature=temperature,
++                            num_return_sequences=autoregressive_batch_size,
++                            length_penalty=length_penalty,
++                            num_beams=num_beams,
++                            repetition_penalty=repetition_penalty,
++                            max_generate_length=max_mel_tokens,
++                            **generation_kwargs
++                        )
++
++                        pending = list(batch_codes.split(1))
++                    codes = pending.pop(0)
+                 gpt_gen_time += time.perf_counter() - m_start_time
+                 if not has_warned and (codes[:, -1] != self.stop_mel_token).any():
+                     warnings.warn(
+@@ -820,10 +849,10 @@ class IndexTTS2:
+                     print(f"fix codes shape: {codes.shape}, codes type: {codes.dtype}")
+                     print(f"code len: {code_lens}")
+ 
+-                dtype = None
++                dtype = torch.bfloat16 if self.use_bf16 else None
+                 with torch.amp.autocast(text_tokens.device.type, enabled=dtype is not None, dtype=dtype):
+                     m_start_time = time.perf_counter()
+-                    diffusion_steps = 25
++
+                     inference_cfg_rate = 0.7
+                     S_infer = self.semantic_codec.decode(codes)
+                     target_lengths = torch.LongTensor([int(S_infer.shape[1] * 1.72 * duration_factor)]).to(codes.device)
+@@ -838,16 +867,29 @@ class IndexTTS2:
+                                                                    torch.LongTensor([cat_condition.size(1)]).to(
+                                                                        cond.device),
+                                                                    ref_mel, style, None, diffusion_steps,
+-                                                                   inference_cfg_rate=inference_cfg_rate)
++                                                                   inference_cfg_rate=inference_cfg_rate, unpadded=True)
+                     vc_target = vc_target[:, :, ref_mel.size(-1):]
++                    if torch.cuda.is_available() and self.device.startswith("cuda"):
++                        torch.cuda.synchronize()
+                     s2mel_time += time.perf_counter() - m_start_time
+ 
+                     m_start_time = time.perf_counter()
+-                    wav = self.bigvgan(vc_target.float()).squeeze().unsqueeze(0)
++                    with torch.amp.autocast(text_tokens.device.type, enabled=False):
++                        bvg_in = vc_target.to(self._bigvgan_dtype)
++                        wav = self.bigvgan(bvg_in).float()
++                        if not torch.isfinite(wav).all():
++                            # Safe fallback to BF16/FP32 if any extreme peak ever overflows FP16
++                            self._bigvgan_dtype = torch.bfloat16 if self.use_bf16 else torch.float32
++                            self.bigvgan = self.bigvgan.to(self._bigvgan_dtype)
++                            wav = self.bigvgan(vc_target.to(self._bigvgan_dtype)).float()
++                            print(f">> BigVGAN overflow guard switched dtype to {self._bigvgan_dtype}")
++                    wav = wav.squeeze().unsqueeze(0)
+                     print(wav.shape)
+                     bigvgan_time += time.perf_counter() - m_start_time
+                     wav = wav.squeeze(1)
+ 
++                # Preserve waveform shape when vocoder peaks exceed PCM headroom.
++                wav = wav / (wav.abs().amax() / 0.99).clamp_min(1.0)
+                 wav = torch.clamp(32767 * wav, -32767.0, 32767.0)
+                 if verbose:
+                     print(f"wav shape: {wav.shape}", "min:", wav.min(), "max:", wav.max())
+@@ -861,6 +903,18 @@ class IndexTTS2:
+         end_time = time.perf_counter()
+ 
+         self._set_gr_progress(0.9, "saving audio...")
++        if isinstance(output_path, list):
++            if len(output_path) != len(ends):
++                raise ValueError('One output path required per paragraph')
++            start = 0
++            for path, end in zip(output_path, ends):
++                parts = self.insert_interval_silence(wavs[start:end], sampling_rate, interval_silence)
++                audio = fade_out_tail(torch.cat(parts, dim=1), sampling_rate)
++                save_pcm_wav(path, audio, sampling_rate)
++                start = end
++            print(f'GPT {gpt_gen_time:.2f}s, s2mel {s2mel_time:.2f}s, BigVGAN {bigvgan_time:.2f}s')
++            yield output_path
++            return
+         wavs = self.insert_interval_silence(wavs, sampling_rate=sampling_rate, interval_silence=interval_silence)
+         wav = torch.cat(wavs, dim=1)
+         # 停止符采样偏早时，末尾可能停在话音中间
+diff --git a/indextts/s2mel/modules/diffusion_transformer.py b/indextts/s2mel/modules/diffusion_transformer.py
+index 1606a40..4eb270d 100644
+--- a/indextts/s2mel/modules/diffusion_transformer.py
++++ b/indextts/s2mel/modules/diffusion_transformer.py
+@@ -183,7 +183,7 @@ class DiT(torch.nn.Module):
+     def setup_caches(self, max_batch_size, max_seq_length):
+         self.transformer.setup_caches(max_batch_size, max_seq_length, use_kv_cache=False)
+         
+-    def forward(self, x, prompt_x, x_lens, t, style, cond, mask_content=False):
++    def forward(self, x, prompt_x, x_lens, t, style, cond, mask_content=False, unpadded=False):
+         """
+             x (torch.Tensor): random noise
+             prompt_x (torch.Tensor): reference mel + zero mel
+@@ -235,8 +235,9 @@ class DiT(torch.nn.Module):
+             
+         x_mask = sequence_mask(x_lens + self.style_as_token + self.time_as_token, max_length=x_in.size(1)).to(x.device).unsqueeze(1) #torch.Size([1, 1, 1863])True
+         input_pos = self.input_pos[:x_in.size(1)]  # (T,) range（0，1863）
+-        x_mask_expanded = x_mask[:, None, :].repeat(1, 1, x_in.size(1), 1) if not self.is_causal else None # torch.Size([1, 1, 1863, 1863]
+-        x_res = self.transformer(x_in, t1.unsqueeze(1), input_pos, x_mask_expanded) # [2, 1863, 512]
++        full_attention = unpadded and not self.is_causal
++        mask = None if self.is_causal or full_attention else x_mask[:, None, :]
++        x_res = self.transformer(x_in, t1.unsqueeze(1), input_pos, mask, full_attention=full_attention)
+         x_res = x_res[:, 1:] if self.time_as_token else x_res
+         x_res = x_res[:, 1:] if self.style_as_token else x_res
+         
+diff --git a/indextts/s2mel/modules/flow_matching.py b/indextts/s2mel/modules/flow_matching.py
+index 245c71f..5483a3b 100644
+--- a/indextts/s2mel/modules/flow_matching.py
++++ b/indextts/s2mel/modules/flow_matching.py
+@@ -6,7 +6,7 @@ import torch.nn.functional as F
+ from indextts.s2mel.modules.diffusion_transformer import DiT
+ from indextts.s2mel.modules.commons import sequence_mask
+ 
+-from tqdm import tqdm
++
+ 
+ class BASECFM(torch.nn.Module, ABC):
+     def __init__(
+@@ -28,7 +28,7 @@ class BASECFM(torch.nn.Module, ABC):
+             self.zero_prompt_speech_token = False
+ 
+     @torch.inference_mode()
+-    def inference(self, mu, x_lens, prompt, style, f0, n_timesteps, temperature=1.0, inference_cfg_rate=0.5):
++    def inference(self, mu, x_lens, prompt, style, f0, n_timesteps, temperature=1.0, inference_cfg_rate=0.5, unpadded=False):
+         """Forward diffusion
+ 
+         Args:
+@@ -52,9 +52,9 @@ class BASECFM(torch.nn.Module, ABC):
+         z = torch.randn([B, self.in_channels, T], device=mu.device) * temperature
+         t_span = torch.linspace(0, 1, n_timesteps + 1, device=mu.device)
+         # t_span = t_span + (-1) * (torch.cos(torch.pi / 2 * t_span) - 1 + t_span)
+-        return self.solve_euler(z, x_lens, prompt, mu, style, f0, t_span, inference_cfg_rate)
++        return self.solve_euler(z, x_lens, prompt, mu, style, f0, t_span, inference_cfg_rate, unpadded)
+ 
+-    def solve_euler(self, x, x_lens, prompt, mu, style, f0, t_span, inference_cfg_rate=0.5):
++    def solve_euler(self, x, x_lens, prompt, mu, style, f0, t_span, inference_cfg_rate=0.5, unpadded=False):
+         """
+         Fixed euler solver for ODEs.
+         Args:
+@@ -82,19 +82,17 @@ class BASECFM(torch.nn.Module, ABC):
+         x[..., :prompt_len] = 0
+         if self.zero_prompt_speech_token:
+             mu[..., :prompt_len] = 0
+-        for step in tqdm(range(1, len(t_span))):
++        if inference_cfg_rate > 0:
++            stacked_prompt_x = torch.cat([prompt_x, torch.zeros_like(prompt_x)], dim=0)
++            stacked_style = torch.cat([style, torch.zeros_like(style)], dim=0)
++            stacked_mu = torch.cat([mu, torch.zeros_like(mu)], dim=0)
++
++        for step in range(1, len(t_span)):
+             dt = t_span[step] - t_span[step - 1]
+             if inference_cfg_rate > 0:
+-                # Stack original and CFG (null) inputs for batched processing
+-                stacked_prompt_x = torch.cat([prompt_x, torch.zeros_like(prompt_x)], dim=0)
+-                stacked_style = torch.cat([style, torch.zeros_like(style)], dim=0)
+-                stacked_mu = torch.cat([mu, torch.zeros_like(mu)], dim=0)
+-                stacked_x = torch.cat([x, x], dim=0)
+-                stacked_t = torch.cat([t.unsqueeze(0), t.unsqueeze(0)], dim=0)
+-
+-                # Perform a single forward pass for both original and CFG inputs
+                 stacked_dphi_dt = self.estimator(
+-                    stacked_x, stacked_prompt_x, x_lens, stacked_t, stacked_style, stacked_mu,
++                    torch.cat([x, x]), stacked_prompt_x, x_lens, t.repeat(2),
++                    stacked_style, stacked_mu, unpadded=unpadded,
+                 )
+ 
+                 # Split the output back into the original and CFG components
+diff --git a/indextts/s2mel/modules/gpt_fast/model.py b/indextts/s2mel/modules/gpt_fast/model.py
+index 0f878bc..6be3c69 100644
+--- a/indextts/s2mel/modules/gpt_fast/model.py
++++ b/indextts/s2mel/modules/gpt_fast/model.py
+@@ -165,9 +165,10 @@ class Transformer(nn.Module):
+                 context: Optional[Tensor] = None,
+                 context_input_pos: Optional[Tensor] = None,
+                 cross_attention_mask: Optional[Tensor] = None,
++                full_attention: bool = False,
+                 ) -> Tensor:
+         assert self.freqs_cis is not None, "Caches must be initialized first"
+-        if mask is None: # in case of non-causal model
++        if mask is None and not full_attention:
+             if not self.training and self.use_kv_cache:
+                 mask = self.causal_mask[None, None, input_pos]
+             else:
+diff --git a/indextts/utils/common.py b/indextts/utils/common.py
+index cf56948..552e552 100644
+--- a/indextts/utils/common.py
++++ b/indextts/utils/common.py
+@@ -55,8 +55,15 @@ def save_pcm_wav(path, wav, sampling_rate):
+     """
+     wav = wav.detach().to(device="cpu", dtype=torch.float32) / PCM16_MAX
+     wav = wav.clamp_(-1.0, 1.0)
+-    encoding_args = {"encoding": "PCM_S", "bits_per_sample": 16} if _torchaudio_honors_wav_encoding_args() else {}
+-    torchaudio.save(path, wav, sampling_rate, **encoding_args)
++    try:
++        encoding_args = {"encoding": "PCM_S", "bits_per_sample": 16} if _torchaudio_honors_wav_encoding_args() else {}
++        torchaudio.save(path, wav, sampling_rate, **encoding_args)
++    except Exception:
++        import soundfile as sf
++        data = wav.numpy()
++        if data.ndim == 2:
++            data = data.T  # (channels, samples) -> (samples, channels)
++        sf.write(path, data, sampling_rate, subtype="PCM_16")
+ 
+ 
+ # 每条生成音频末尾统一施加的淡出斜坡长度。
+@@ -104,7 +111,12 @@ def fade_out_tail(wav, sampling_rate, fade_ms=TAIL_FADE_MS):
+ 
+ 
+ def load_audio(audiopath, sampling_rate):
+-    audio, sr = torchaudio.load(audiopath)
++    try:
++        audio, sr = torchaudio.load(audiopath)
++    except Exception:
++        import soundfile as sf
++        data, sr = sf.read(audiopath, dtype="float32", always_2d=True)
++        audio = torch.from_numpy(data.T.copy())
+     # print(f"wave shape: {audio.shape}, sample_rate: {sr}")
+ 
+     if audio.size(0) > 1:  # mix to mono
+diff --git a/indextts/utils/utils.py b/indextts/utils/utils.py
+index 82cf878..1a4a67c 100644
+--- a/indextts/utils/utils.py
++++ b/indextts/utils/utils.py
+@@ -8,7 +8,12 @@ MATPLOTLIB_FLAG = False
+ 
+ 
+ def load_audio(audiopath, sampling_rate):
+-    audio, sr = torchaudio.load(audiopath)
++    try:
++        audio, sr = torchaudio.load(audiopath)
++    except Exception:
++        import soundfile as sf
++        data, sr = sf.read(audiopath, dtype="float32", always_2d=True)
++        audio = torch.from_numpy(data.T.copy())
+     #print(f"wave shape: {audio.shape}, sample_rate: {sr}")
+ 
+     if audio.size(0) > 1:  # mix to mono
